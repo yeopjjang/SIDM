@@ -1,0 +1,34 @@
+reco_inclusive_1muLj_1egmLj_abcd_preview:
+  obj_cuts:
+    electrons:
+    - pT > 10 GeV
+    - '|eta| < 2.4'
+    - MVANonIsoWPL
+    muons:
+    - looseID
+    - pT > 5 GeV
+    - '|eta| < 2.4'
+    photons:
+    - pT > 20 GeV
+    - '|eta| < 2.5'
+    - Custom Cutbased
+    - pixelSeed
+    - Photon DR Veto 0p025
+    dsaMuons:
+    - pT > 10 GeV
+    - '|eta| < 2.4'
+    - displaced ID
+    - all
+  postLj_obj_cuts:
+    ljs:
+    - pT > 30 GeV
+    - '|eta| < 2.4'
+    mu_ljs:
+    - Mu >= 2
+  evt_cuts:
+  - pass triggers
+  - PV filter
+  - pass flags
+  - '>=2 LJs'
+  - '>=1 mu_ljs'
+  - '>=1 egm_ljs'
