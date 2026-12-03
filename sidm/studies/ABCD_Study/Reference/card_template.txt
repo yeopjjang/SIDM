@@ -1,0 +1,22 @@
+# Counting Experiment Template for One Signal and Multiple Backgrounds
+imax 1  number of channels (bins)
+jmax 3  number of backgrounds (ttbar, DY, qcd)
+kmax 4  number of systematic uncertainties
+------------
+# Expected Limit: Set 'observation' to your total expected background sum!
+bin bin1
+observation {obs}
+------------
+# Specification of signal and background processes
+# Signal process ID must be 0. Background IDs must be 1, 2, 3...
+bin          bin1          bin1       bin1       bin1
+process      signal        TTJ        DYJ        QCD
+process      0             1          2          3
+rate         {sig}         {ttj}      {dyj}      {qcd}
+------------
+# Systematic uncertainties (nuisance parameters)
+lumi    lnN  1.025         1.025      1.025      1.025
+tt_sys  lnN  -             1.06       -          -
+dy_sys  lnN  -             -          1.03       -
+qcd_sys lnN  -             -          -          1.20
+* autoMCStats 0
