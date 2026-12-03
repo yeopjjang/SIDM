@@ -9,6 +9,7 @@ Usage: python add_ntuples_uproot.py -o OUTPUT_CONFIG -n NTUPLE_NAME -c NTUPLE_CO
 
 from __future__ import print_function
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import yaml
 import uproot
@@ -36,6 +37,19 @@ parser.add_argument("--samples", nargs='+', default=None,
 parser.add_argument("--filelists-dir",
                     help=("Read '<sample>_skim.txt' or '<sample>_full.txt' fragments "
                           "from this directory instead of listing the remote directory"))
+parser.add_argument("--file-list",
+                    help=("Read a single text file containing full ROOT URLs and group "
+                          "them by the sample directory below --directory"))
+parser.add_argument("--read-directory",
+                    help=("Optional alternate directory used only when opening ROOT "
+                          "files, e.g. the xcache redirector"))
+parser.add_argument("--workers", type=int, default=16,
+                    help="Number of concurrent ROOT files to inspect for skim factors")
+parser.add_argument("--retries", type=int, default=2,
+                    help="Number of retries after a ROOT file read failure")
+parser.add_argument("--max-consecutive-read-failures", type=int, default=20,
+                    help=("Abort after this many consecutive ROOT read failures "
+                          "instead of writing an invalid skim factor"))
 # fixme: add option to associate multiple subdirectories with one process name
 args = parser.parse_args()
 
@@ -66,10 +80,14 @@ def parse_name(name):
         "TTJets_TuneCP5_13TeV" : "TTJets",
         "TTJets_TuneCP5" : "TTJets",
         "WW_TuneCP5_13TeV" : "WW",
+        "WW_TuneCP5_13TeV_pythia8" : "WW",
         "WZ_TuneCP5_13TeV" : "WZ",
+        "WZ_TuneCP5_13TeV_pythia8" : "WZ",
         "ZZ_TuneCP5_13TeV" : "ZZ",
+        "ZZ_TuneCP5_13TeV_pythia8" : "ZZ",
         "Run2018C" : "DoubleMuon_2018C",
         "Run2018C_15Feb2022_UL2018": "DoubleMuon_2018C",
+        "Run2018A_15Feb2022_UL2018": "DoubleMuon_2018A",
 
         "Run2018B_15Feb2022_UL2018_Block1": "DoubleMuon_2018B_0",
         "Run2018B_15Feb2022_UL2018_Block2": "DoubleMuon_2018B_1",
@@ -199,7 +217,7 @@ def descend(ntuple_path, sample_path, choose_first_dir=False):
 
 # Set up xrd client
 redirector = args.directory.split("//store")[0]
-xrd_client = None if args.filelists_dir else client.FileSystem(redirector)
+xrd_client = None if (args.filelists_dir or args.file_list) else client.FileSystem(redirector)
 
 coffea_casa_dir = args.directory.replace("cmseos.fnal.gov", "xcache")
 output = {
@@ -209,7 +227,29 @@ output = {
     }
 }
 ntuple_path = args.directory.split(redirector)[1]
-if args.filelists_dir:
+if args.file_list:
+    samples_by_path = {}
+    directory = args.directory.rstrip("/") + "/"
+    for raw_line in Path(args.file_list).read_text().splitlines():
+        url = raw_line.strip()
+        if not url:
+            continue
+        if not url.startswith(directory):
+            raise ValueError(f"File URL is outside --directory: {url}")
+        relative_path = url.removeprefix(directory)
+        sample_path, separator, filename = relative_path.rpartition("/")
+        if not separator or "/" in sample_path:
+            raise ValueError(f"Expected '<sample>/<file>.root': {url}")
+        samples_by_path.setdefault(sample_path, []).append(filename)
+    samples = [
+        {
+            "simple_name": parse_name(sample_path),
+            "sample_path": sample_path,
+            "files": files,
+        }
+        for sample_path, files in samples_by_path.items()
+    ]
+elif args.filelists_dir:
     if args.samples is None:
         parser.error("--samples is required with --filelists-dir")
 
@@ -238,7 +278,7 @@ else:
 # Traverse ntuple directory and construct output dictionary
 # Assumes same structure as root://cmseos.fnal.gov//store/group/lpcmetx/SIDM/ffNtupleV4/2018/
 for sample in samples:
-    if args.filelists_dir:
+    if args.filelists_dir or args.file_list:
         simple_name = sample["simple_name"]
         sample_path = sample["sample_path"]
         files = sample["files"]
@@ -255,7 +295,7 @@ for sample in samples:
         continue
     output[args.name]["samples"][simple_name] = {}
 
-    if not args.filelists_dir:
+    if not (args.filelists_dir or args.file_list):
         # Descend one layer, expecting to find a single directory
         try:
             for _ in range(2):
@@ -284,51 +324,77 @@ for sample in samples:
     if args.skim:
         skimmed_evts = 0
         original_evts = 0
-        # check first 10 files for valid OriginalEventIndex and sufficient stats
-        for file in files[:10000]:
+        read_directory = args.read_directory or args.directory
+
+        def read_skim_counts(file):
+            read_directory = args.read_directory or args.directory
             file_path = (
-                f"{args.directory.rstrip('/')}/"
+                f"{read_directory.rstrip('/')}/"
                 f"{sample_path.strip('/')}/{file}"
             )
-            try:
-                with uproot.open(file_path) as in_file:
-                    if "Events" not in in_file:
-                        print(f"No Events tree in {file_path}")
-                        print("skipping")
-                        continue
+            for attempt in range(args.retries + 1):
+                try:
+                    with uproot.open(file_path) as in_file:
+                        if "Events" not in in_file:
+                            return file_path, None, None, "No Events tree"
 
-                    tree = in_file["Events"]
-                    file_skimmed_evts = tree.num_entries
-                    if file_skimmed_evts == 0:
-                        print(f"No events in {file_path}")
-                        print("skipping")
-                        continue
+                        tree = in_file["Events"]
+                        file_skimmed_evts = tree.num_entries
+                        if file_skimmed_evts == 0:
+                            return file_path, None, None, "No events"
 
-                    file_original_evts = int(
-                        tree["OriginalEventIndex"].array(
-                            entry_stop=1,
-                            library="np",
-                        )[0]
+                        file_original_evts = int(
+                            tree["OriginalEventIndex"].array(
+                                entry_stop=1,
+                                library="np",
+                            )[0]
+                        )
+                    break
+                except Exception as e:
+                    if attempt == args.retries:
+                        return file_path, None, None, str(e)
+
+            return file_path, file_skimmed_evts, file_original_evts, None
+
+        # Inspect files in small concurrent batches, preserving deterministic
+        # accumulation order and the existing event threshold.
+        stop = False
+        consecutive_read_failures = 0
+        files_to_check = files[:10000]
+        for batch_start in range(0, len(files_to_check), args.workers):
+            batch = files_to_check[batch_start:batch_start + args.workers]
+            with ThreadPoolExecutor(max_workers=args.workers) as executor:
+                results = executor.map(read_skim_counts, batch)
+            for file_path, file_skimmed_evts, file_original_evts, error in results:
+                if error is not None:
+                    print(f"{error} in {file_path}")
+                    print("skipping")
+                    if error not in ("No Events tree", "No events"):
+                        consecutive_read_failures += 1
+                        if consecutive_read_failures >= args.max_consecutive_read_failures:
+                            raise RuntimeError(
+                                "Aborting after "
+                                f"{consecutive_read_failures} consecutive ROOT read failures"
+                            )
+                    else:
+                        consecutive_read_failures = 0
+                    continue
+                consecutive_read_failures = 0
+                if file_original_evts == 0:
+                    print("invalid OriginalEventIndex, going to next file")
+                else:
+                    skimmed_evts += file_skimmed_evts
+                    original_evts += file_original_evts
+                    print(
+                        skimmed_evts,
+                        original_evts,
+                        file_skimmed_evts/file_original_evts,
+                        skimmed_evts/original_evts,
                     )
-            except Exception as e:
-                print(e)
-                print(f"failed reading {file_path}")
-                print("skipping")
-                continue
-
-            # Go to next file if OriginalEventIndex is invalid
-            if file_original_evts == 0:
-                print("invalid OriginalEventIndex, going to next file")
-            else:
-                skimmed_evts += file_skimmed_evts
-                original_evts += file_original_evts
-                print(
-                    skimmed_evts,
-                    original_evts,
-                    file_skimmed_evts/file_original_evts,
-                    skimmed_evts/original_evts,
-                )
-            if skimmed_evts > 100000:
+                if skimmed_evts > 100000:
+                    stop = True
+                    break
+            if stop:
                 break
         try:
             skim_factor = skimmed_evts / original_evts
